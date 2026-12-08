@@ -1,0 +1,346 @@
+# ws.ps1 - read-only Windows quick survey: security posture and signs of compromise.
+# Run in PowerShell "Run as Administrator":
+#   [Net.ServicePointManager]::SecurityProtocol=3072; irm tdanh2711.github.io/ws | iex
+# Windows 7 / PowerShell 2.0:
+#   [Net.ServicePointManager]::SecurityProtocol=3072; iex (New-Object Net.WebClient).DownloadString('https://tdanh2711.github.io/ws/')
+# It only reads. It saves one copy of the report in %TEMP% unless $WsNoSave=1 is set first.
+# Signature checks open files; an antivirus with real-time protection scans them and may quarantine what it finds.
+& {
+#region common
+$WsVer = '2026.12.08-2'
+$ErrorActionPreference = 'SilentlyContinue'
+$WsT0 = Get-Date
+$WsOut = New-Object System.Collections.ArrayList
+$WsWarn = New-Object System.Collections.ArrayList
+$WsSigCache = @{}
+$WsProcCache = $null
+function wsL([string]$s) { [void]$WsOut.Add($s) }
+function wsH([string]$t) { wsL ''; wsL ('==== ' + $t + ' ====') }
+function wsW([string]$s) { [void]$WsWarn.Add($s); wsL ('  [!] ' + $s) }
+function wsM([string]$s, [int]$n = 220) {
+  if (-not $s) { return '' }
+  $s = $s -replace '[\r\n\t]+', ' '
+  $s = $s -replace '(?i)\b(pass(word|wd)?|pwd|token|secret|api_?key)\b\s*[:=]\s*\S+', '$1_masked'
+  $s = $s -replace '[\w.+-]+@([\w-]+\.)+[a-zA-Z]{2,}', '***@mail'
+  $s = $s.Replace([string][char]0xA0, '<NBSP>')
+  if ($s.Length -gt $n) { $s = $s.Substring(0, $n) + '...' }
+  $s
+}
+function wsD($d) { if ($d) { try { ([datetime]$d).ToString('yyyy-MM-dd HH:mm') } catch { [string]$d } } else { '-' } }
+function wsWmiD($o, $v) { if ($v) { try { $o.ConvertToDateTime($v).ToString('yyyy-MM-dd HH:mm') } catch { '-' } } else { '-' } }
+function wsUW([string]$p) { $p -match '(?i)\\(ProgramData|AppData|Temp|Users\\Public|Downloads|RECYCLER[^\\]*|\$Recycle\.Bin|Perflogs)\\' }
+function wsExe([string]$cmd) {
+  if (-not $cmd) { return '' }
+  $c = [Environment]::ExpandEnvironmentVariables($cmd.Trim())
+  if ($c.StartsWith('"')) { return $c.Substring(1, ($c.IndexOf('"', 1) - 1)) }
+  if ($c -match '^(.+?\.(exe|com|bat|cmd|ps1|vbs|js|dll|scr))(\s|$|,)') { return $Matches[1] }
+  ($c -split ' ')[0]
+}
+function wsSig([string]$p) {
+  if (-not $p) { return '-' }
+  if ($WsSigCache.ContainsKey($p)) { return $WsSigCache[$p] }
+  $r = 'missing'
+  if (Test-Path -LiteralPath $p -PathType Leaf) {
+    $s = Get-AuthenticodeSignature -FilePath $p
+    $r = [string]$s.Status
+    if ($s.SignerCertificate) { $r += ':' + ($s.SignerCertificate.Subject -replace '^CN="?([^,"]+).*$', '$1') }
+  }
+  $WsSigCache[$p] = $r
+  $r
+}
+function wsProcs {
+  if ($null -eq $WsProcCache) {
+    $h = @{}
+    foreach ($p in @(Get-WmiObject Win32_Process)) { $h[[int]$p.ProcessId] = $p }
+    Set-Variable -Name WsProcCache -Value $h -Scope 1
+  }
+  $WsProcCache
+}
+function wsTail([string]$f, [int]$n) {
+  try {
+    $fs = New-Object IO.FileStream($f, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite,Delete')
+    if ($fs.Length -gt 4MB) { [void]$fs.Seek($fs.Length - 4MB, [IO.SeekOrigin]::Begin) }
+    $br = New-Object IO.BinaryReader($fs); $b = $br.ReadBytes(4MB); $br.Close()
+    $all = if ($b.Length -gt 3 -and $b[1] -eq 0 -and $b[3] -eq 0) { [Text.Encoding]::Unicode.GetString($b) } else { [Text.Encoding]::UTF8.GetString($b) }
+    $l = @($all -split "`r?`n" | Where-Object { $_.Trim() }); if ($l.Count -gt $n) { $l = $l[($l.Count - $n)..($l.Count - 1)] }; $l
+  } catch { @('cannot read: ' + $_.Exception.Message) }
+}
+$profiles = @(Get-ChildItem 'C:\Users' -Force | Where-Object { $_.PSIsContainer } | ForEach-Object { $_.FullName })
+$WsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+wsL ('ws.ps1 ' + $WsVer + '  read-only Windows survey  ' + (Get-Date).ToString('yyyy-MM-dd HH:mm:ss zzz'))
+if (-not $WsAdmin) { wsW 'Not running as Administrator: many checks below will be empty or partial.' }
+#endregion
+#region s1-system
+wsH '1. SYSTEM'
+$os = Get-WmiObject Win32_OperatingSystem; $cs = Get-WmiObject Win32_ComputerSystem
+wsL ('Host {0}   domain/workgroup {1}   user {2}\{3}' -f $env:COMPUTERNAME, $cs.Domain, $env:USERDOMAIN, $env:USERNAME)
+wsL ('OS {0} {1} build {2}   installed {3}   last boot {4}' -f $os.Caption, $os.OSArchitecture, $os.BuildNumber, (wsWmiD $os $os.InstallDate), (wsWmiD $os $os.LastBootUpTime))
+wsL ('Hardware {0} {1}   RAM {2} GB   PowerShell {3}' -f $cs.Manufacturer, $cs.Model, [math]::Round($cs.TotalPhysicalMemory / 1GB, 1), $PSVersionTable.PSVersion)
+foreach ($d in @(Get-WmiObject Win32_LogicalDisk -Filter 'DriveType=3 OR DriveType=2')) {
+  if ($d.Size) { wsL ('Disk {0} {1}  {2} GB, free {3} GB ({4}%)  type {5}' -f $d.DeviceID, $d.VolumeName, [math]::Round($d.Size / 1GB), [math]::Round($d.FreeSpace / 1GB), [math]::Round(100 * $d.FreeSpace / $d.Size), $d.DriveType) }
+  if ($d.Size -and ($d.FreeSpace / $d.Size) -lt 0.1) { wsW ('Disk ' + $d.DeviceID + ' has less than 10% free') }
+}
+foreach ($n in @(Get-WmiObject Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=True')) {
+  wsL ('NIC {0}  MAC {1}  IP {2}  GW {3}  DNS {4}  DHCP {5}' -f $n.Description, $n.MACAddress, ($n.IPAddress -join ','), ($n.DefaultIPGateway -join ','), ($n.DNSServerSearchOrder -join ','), $n.DHCPEnabled)
+}
+wsL 'Installed programs (newest first):'
+$apps = @()
+foreach ($k in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*') {
+  $apps += @(Get-ItemProperty $k | Where-Object { $_.DisplayName -and -not $_.SystemComponent -and -not $_.ParentKeyName })
+}
+foreach ($a in @($apps | Sort-Object InstallDate -Descending | Select-Object DisplayName, DisplayVersion, Publisher, InstallDate -Unique)) {
+  wsL ('  {0} | {1} | {2} | {3}' -f $a.InstallDate, $a.DisplayName, $a.DisplayVersion, $a.Publisher)
+}
+#endregion
+#region s2-protection
+wsH '2. PROTECTION'
+$fwp = 'HKLM:\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy'
+foreach ($p in @(@('Domain', 'DomainProfile'), @('Private', 'StandardProfile'), @('Public', 'PublicProfile'))) {
+  $loc = (Get-ItemProperty ($fwp + '\' + $p[1])).EnableFirewall
+  $gpo = (Get-ItemProperty ('HKLM:\SOFTWARE\Policies\Microsoft\WindowsFirewall\' + $p[1])).EnableFirewall
+  $on = if ($null -ne $gpo) { $gpo } else { $loc }
+  wsL ('Firewall {0}: {1}{2}' -f $p[0], $(if ($on -eq 1) { 'ON' } else { 'OFF' }), $(if ($null -ne $gpo) { ' (set by policy)' } else { '' }))
+  if ($on -ne 1) { wsW ('Windows Firewall is OFF for the ' + $p[0] + ' profile') }
+}
+if (Get-Command Get-MpComputerStatus) {
+  $mp = Get-MpComputerStatus
+  if ($mp) {
+    wsL ('Defender: service {0}, antivirus {1}, real-time {2}, signatures {3}, quick scan {4}, full scan {5}, engine {6}' -f $mp.AMServiceEnabled, $mp.AntivirusEnabled, $mp.RealTimeProtectionEnabled, (wsD $mp.AntivirusSignatureLastUpdated), (wsD $mp.QuickScanEndTime), (wsD $mp.FullScanEndTime), $mp.AMProductVersion)
+    if (-not $mp.RealTimeProtectionEnabled) { wsW 'Defender real-time protection is OFF (fine only if another antivirus is active)' }
+    if ($mp.AntivirusSignatureLastUpdated -and $mp.AntivirusSignatureLastUpdated -lt (Get-Date).AddDays(-7)) { wsW 'Defender signatures are older than 7 days' }
+    $pref = Get-MpPreference
+    foreach ($x in @($pref.ExclusionPath) + @($pref.ExclusionProcess) + @($pref.ExclusionExtension)) { if ($x) { wsL ('  Defender exclusion: ' + $x) } }
+    foreach ($t in @(Get-MpThreatDetection | Sort-Object InitialDetectionTime -Descending | Select-Object -First 15)) {
+      $nm = (Get-MpThreat | Where-Object { $_.ThreatID -eq $t.ThreatID } | Select-Object -First 1).ThreatName
+      wsW ('Defender detection {0} {1} action {2}: {3}' -f (wsD $t.InitialDetectionTime), $nm, $t.ThreatStatusID, (wsM (($t.Resources) -join ' ; ') 200))
+    }
+  }
+} else { wsL 'Defender cmdlets not available' }
+foreach ($av in @(Get-WmiObject -Namespace root\SecurityCenter2 -Class AntiVirusProduct)) {
+  $st = [int]$av.productState
+  wsL ('Antivirus registered: {0}  state 0x{1:X6} ({2}, {3})' -f $av.displayName, $st, $(if ($st -band 0x1000) { 'on' } else { 'off' }), $(if ($st -band 0x10) { 'outdated' } else { 'up to date' }))
+}
+$hf = @(Get-WmiObject Win32_QuickFixEngineering | ForEach-Object { $d = $null; try { $d = [datetime]$_.InstalledOn } catch { }; New-Object PSObject -Property @{Id = $_.HotFixID; D = $d } } | Sort-Object D -Descending)
+wsL ('Updates installed: {0}; newest: {1}' -f $hf.Count, (($hf | Select-Object -First 4 | ForEach-Object { $_.Id + ' ' + (wsD $_.D) }) -join ', '))
+if ($hf.Count -and $hf[0].D -and $hf[0].D -lt (Get-Date).AddDays(-90)) { wsW ('Newest Windows update is from ' + (wsD $hf[0].D) + ' (older than 90 days)') }
+$wu = Get-WmiObject Win32_Service -Filter "Name='wuauserv'"
+wsL ('Windows Update service: ' + $wu.StartMode + ' / ' + $wu.State); if ($wu.StartMode -eq 'Disabled') { wsW 'Windows Update service is disabled' }
+$smb1 = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters').SMB1
+if (Get-Command Get-SmbServerConfiguration) { $smb1 = [int](Get-SmbServerConfiguration).EnableSMB1Protocol }
+wsL ('SMBv1 server: ' + $(if ($smb1 -eq 0) { 'off' } else { 'ON' })); if ($smb1 -ne 0) { wsW 'SMBv1 is enabled (WannaCry-era protocol)' }
+$ts = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+$rdp = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+wsL ('Remote Desktop: {0}, port {1}, NLA {2}' -f $(if ($ts.fDenyTSConnections -eq 0) { 'ENABLED' } else { 'disabled' }), $rdp.PortNumber, $rdp.UserAuthentication)
+if ($ts.fDenyTSConnections -eq 0 -and $rdp.UserAuthentication -ne 1) { wsW 'Remote Desktop is enabled without Network Level Authentication' }
+foreach ($u in @(Get-WmiObject Win32_UserAccount -Filter 'LocalAccount=True')) {
+  wsL ('Local user {0}  disabled {1}  password expires {2}  locked {3}' -f $u.Name, $u.Disabled, $u.PasswordExpires, $u.Lockout)
+  if ($u.SID -match '-501$' -and -not $u.Disabled) { wsW 'Guest account is enabled' }
+}
+$ag = Get-WmiObject Win32_Group -Filter "LocalAccount=True AND SID='S-1-5-32-544'"
+if ($ag) {
+  $mem = @(([ADSI]('WinNT://./' + $ag.Name + ',group')).psbase.Invoke('Members') | ForEach-Object { ([ADSI]$_).InvokeGet('AdsPath') -replace '^WinNT://', '' })
+  wsL ('Administrators group: ' + ($mem -join ', '))
+}
+#endregion
+#region s3-logs
+wsH '3. LOGS AND AUDIT (how far back an incident can be traced)'
+foreach ($ln in 'Security', 'System', 'Application', 'Windows PowerShell', 'Microsoft-Windows-PowerShell/Operational', 'Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational', 'Microsoft-Windows-Sysmon/Operational') {
+  $l = Get-WinEvent -ListLog $ln
+  if (-not $l) { wsL ('Log ' + $ln + ': not present'); continue }
+  $old = (Get-WinEvent -LogName $ln -Oldest -MaxEvents 1).TimeCreated
+  $days = if ($old) { [math]::Round(((Get-Date) - $old).TotalDays, 1) } else { 0 }
+  wsL ('Log {0}: max {1} MB, {2} records, oldest {3} ({4} days), mode {5}, enabled {6}' -f $ln, [math]::Round($l.MaximumSizeInBytes / 1MB), $l.RecordCount, (wsD $old), $days, $l.LogMode, $l.IsEnabled)
+  if ($ln -eq 'Security' -and $days -lt 30) { wsW ('Security log keeps only ' + $days + ' days') }
+}
+foreach ($a in @(@('Logon', '{0CCE9215-69AE-11D9-BED3-505054503030}'), @('Process creation', '{0CCE922B-69AE-11D9-BED3-505054503030}'))) {
+  $o = @(auditpol /get /subcategory:$($a[1]) 2>$null | Where-Object { $_ -match '\S' }) | Select-Object -Last 1
+  wsL ('Audit {0}: {1}' -f $a[0], (([string]$o).Trim() -replace '\s{2,}', ' = '))
+}
+$cl = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit').ProcessCreationIncludeCmdLine_Enabled
+$sb = (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging').EnableScriptBlockLogging
+wsL ('Command line in 4688: {0}; PowerShell script block logging: {1}' -f [int]$cl, [int]$sb)
+wsL 'Failed logons, last 7 days (account | source | count):'
+$fl = @(Get-WinEvent -FilterHashtable @{LogName = 'Security'; Id = 4625; StartTime = (Get-Date).AddDays(-7) } -MaxEvents 20000)
+foreach ($g in @($fl | Group-Object { $_.Properties[5].Value + ' | ' + $_.Properties[19].Value } | Sort-Object Count -Descending | Select-Object -First 15)) { wsL ('  ' + $g.Name + ' | ' + $g.Count) }
+if ($fl.Count -ge 100) { wsW ($fl.Count.ToString() + ' failed logons in 7 days') }
+wsL 'Remote Desktop logons (4624 type 10), last 30 days (account | source | count):'
+$xp = "*[System[(EventID=4624) and TimeCreated[timediff(@SystemTime) <= 2592000000]]] and *[EventData[Data[@Name='LogonType']='10']]"
+foreach ($g in @(Get-WinEvent -LogName Security -FilterXPath $xp -MaxEvents 5000 | Group-Object { $_.Properties[5].Value + ' | ' + $_.Properties[18].Value } | Sort-Object Count -Descending | Select-Object -First 15)) { wsL ('  ' + $g.Name + ' | ' + $g.Count) }
+#endregion
+#region s4-remote
+wsH '4. SESSIONS AND REMOTE-ACCESS TOOLS'
+wsL 'Logged-on sessions (quser):'
+foreach ($q in @(quser 2>&1)) { wsL ('  ' + $q) }
+$rt = 'AnyDesk|UltraViewer|TeamViewer|Chrome Remote|remoting_host|RustDesk|ScreenConnect|ConnectWise|Splashtop|Radmin|VNC|LogMeIn|AeroAdmin|Ammyy|DWAgent|MeshAgent|Atera|NinjaRMM|ToDesk|Sunlogin|SimpleHelp|Supremo|ZohoAssist|Parsec|NoMachine|GoToAssist|BeyondTrust|Kaseya|Action1|Level\.io'
+foreach ($s in @(Get-WmiObject Win32_Service | Where-Object { ($_.Name + ' ' + $_.DisplayName + ' ' + $_.PathName) -match $rt })) {
+  wsL ('Remote tool service: {0} [{1}/{2}] {3}' -f $s.DisplayName, $s.State, $s.StartMode, (wsM $s.PathName 150))
+  if ($s.State -eq 'Running') { wsW ('Remote-access service running: ' + $s.DisplayName) }
+}
+foreach ($p in @((wsProcs).Values | Where-Object { ($_.Name + ' ' + $_.ExecutablePath) -match $rt })) { wsL ('Remote tool process: PID {0} {1}' -f $p.ProcessId, $p.ExecutablePath) }
+$logs = @('C:\ProgramData\AnyDesk\connection_trace.txt', (${env:ProgramFiles(x86)} + '\UltraViewer\ConnectionLog.log'), ($env:ProgramFiles + '\TeamViewer\Connections_incoming.txt'), (${env:ProgramFiles(x86)} + '\TeamViewer\Connections_incoming.txt'))
+foreach ($pf in $profiles) { $logs += ($pf + '\AppData\Roaming\AnyDesk\connection_trace.txt'); $logs += ($pf + '\AppData\Roaming\UltraViewer\Connection_IN_Log.txt') }
+foreach ($f in $logs) {
+  if (Test-Path -LiteralPath $f) { wsL ('Last connections in ' + $f + $(if ($f -match 'AnyDesk') { ' (times are UTC)' } else { '' }) + ':'); foreach ($x in (wsTail $f 15)) { wsL ('  ' + (wsM $x 200)) } }
+}
+foreach ($e in @(Get-WinEvent -FilterHashtable @{LogName = 'Application'; ProviderName = 'chromoting' } -MaxEvents 8)) { wsL ('Chrome Remote Desktop {0}: {1}' -f (wsD $e.TimeCreated), (wsM $e.Message 160)) }
+foreach ($e in @(Get-WinEvent -FilterHashtable @{LogName = 'Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational'; Id = 1149 } -MaxEvents 10)) {
+  wsL ('RDP connection {0}: user {1} from {2}' -f (wsD $e.TimeCreated), $e.Properties[0].Value, $e.Properties[2].Value)
+}
+#endregion
+#region s5-autostart
+wsH '5. PROGRAMS THAT START BY THEMSELVES'
+$runKeys = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce')
+foreach ($sid in @(Get-ChildItem 'Registry::HKEY_USERS' | Where-Object { $_.PSChildName -notmatch '_Classes$' } | ForEach-Object { $_.PSChildName })) {
+  $runKeys += ('Registry::HKEY_USERS\' + $sid + '\Software\Microsoft\Windows\CurrentVersion\Run'); $runKeys += ('Registry::HKEY_USERS\' + $sid + '\Software\Microsoft\Windows\CurrentVersion\RunOnce')
+}
+foreach ($k in $runKeys) {
+  $item = Get-ItemProperty $k
+  if (-not $item) { continue }
+  foreach ($pr in @($item.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' })) {
+    $exe = wsExe ([string]$pr.Value)
+    wsL ('Run {0} | {1} = {2} | {3}' -f ($k -replace '^.*::|^HKLM:\\SOFTWARE\\', ''), $pr.Name, (wsM ([string]$pr.Value) 180), (wsSig $exe))
+    if (wsUW $exe) { wsW ('Autostart from a user-writable folder: ' + $pr.Name + ' -> ' + $exe) }
+  }
+}
+$wl = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+wsL ('Winlogon Shell={0}  Userinit={1}' -f $wl.Shell, $wl.Userinit)
+if ($wl.Shell -notmatch '^explorer\.exe$' -or $wl.Userinit -notmatch '^C:\\Windows\\system32\\userinit\.exe,?$') { wsW 'Winlogon Shell/Userinit is not the default' }
+foreach ($ife in @(Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options' | Where-Object { (Get-ItemProperty $_.PSPath).Debugger })) {
+  wsW ('Debugger hijack on ' + $ife.PSChildName + ': ' + (Get-ItemProperty $ife.PSPath).Debugger)
+}
+foreach ($dir in @('C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp') + @($profiles | ForEach-Object { $_ + '\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup' })) {
+  foreach ($f in @(Get-ChildItem -LiteralPath $dir -Force | Where-Object { $_.Name -ne 'desktop.ini' })) { wsL ('Startup folder: {0} (created {1})' -f $f.FullName, (wsD $f.CreationTime)) }
+}
+wsL 'Scheduled tasks outside \Microsoft\:'
+try {
+  $sch = New-Object -ComObject Schedule.Service; $sch.Connect()
+  $todo = New-Object System.Collections.Stack; $todo.Push($sch.GetFolder('\'))
+  while ($todo.Count) {
+    $fo = $todo.Pop()
+    foreach ($sub in @($fo.GetFolders(0))) { if ($sub.Path -notlike '\Microsoft*') { $todo.Push($sub) } }
+    foreach ($t in @($fo.GetTasks(1))) {
+      $acts = @(); foreach ($a in @($t.Definition.Actions)) { if ($a.Type -eq 0) { $acts += ($a.Path + ' ' + $a.Arguments) } else { $acts += ('type ' + $a.Type) } }
+      $act = $acts -join ' ; '
+      wsL ('  {0} | enabled {1} | last {2} | user {3} | {4}' -f $t.Path, $t.Enabled, (wsD $t.LastRunTime), $t.Definition.Principal.UserId, (wsM $act 200))
+      if ((wsUW (wsExe $act)) -or $act -match '(?i)-enc|frombase64|mshta|regsvr32|rundll32.*http|bitsadmin|certutil.*-url') { wsW ('Suspicious scheduled task: ' + $t.Path) }
+    }
+  }
+} catch { wsL ('  cannot read tasks: ' + $_.Exception.Message) }
+wsL 'Services not from C:\Windows (name | state/start | account | path | signature):'
+foreach ($s in @(Get-WmiObject Win32_Service | Where-Object { $_.PathName -and $_.PathName -notmatch '(?i)^"?C:\\Windows\\' } | Sort-Object Name)) {
+  $exe = wsExe $s.PathName
+  wsL ('  {0} | {1}/{2} | {3} | {4} | {5}' -f $s.Name, $s.State, $s.StartMode, $s.StartName, (wsM $s.PathName 160), (wsSig $exe))
+  if (wsUW $exe) { wsW ('Service runs from a user-writable folder: ' + $s.Name + ' -> ' + $exe) }
+}
+foreach ($c in @(Get-WmiObject -Namespace root\subscription -Class __EventConsumer | Where-Object { $_.__CLASS -match 'CommandLine|ActiveScript' })) {
+  wsW ('WMI persistence {0} {1}: {2}' -f $c.__CLASS, $c.Name, (wsM ([string]$c.CommandLineTemplate + [string]$c.ScriptFileName) 160))
+}
+#endregion
+#region s6-processes
+wsH '6. RUNNING PROGRAMS OUTSIDE C:\Windows (path | signature | processes PID<parent | command line of the first)'
+foreach ($g in @((wsProcs).Values | Where-Object { $_.ExecutablePath -and $_.ExecutablePath -notmatch '(?i)^C:\\Windows\\' } | Group-Object ExecutablePath | Sort-Object Name)) {
+  $path = $g.Name; $sig = wsSig $path; $first = $g.Group[0]
+  $pids = (@($g.Group | Select-Object -First 6 | ForEach-Object { [string]$_.ProcessId + '<' + $_.ParentProcessId }) -join ' ') + $(if ($g.Count -gt 6) { ' +' + ($g.Count - 6) } else { '' })
+  wsL ('{0} | {1} | {2} | {3}' -f $path, $sig, $pids, (wsM $first.CommandLine 160))
+  if (wsUW $path) {
+    $dir = Split-Path $path
+    $bad = @(Get-ChildItem -LiteralPath $dir -Force -Filter *.dll | Where-Object { (wsSig $_.FullName) -notlike 'Valid*' } | ForEach-Object { $_.Name })
+    $orig = (Get-Item -LiteralPath $path).VersionInfo.OriginalFilename
+    if ($path -match '(?i)\\AppData\\Local\\Apps\\2\.0\\') { wsL '    (ClickOnce application: installed per user by design)' }
+    else { wsW ('Program running from a user-writable folder (' + $sig + '): ' + $path) }
+    if ($bad.Count -and $sig -like 'Valid*') { wsW ('Possible DLL side-loading: signed ' + (Split-Path $path -Leaf) + ' next to unsigned ' + ($bad -join ', ')) }
+    if ($orig -and ($orig -replace '\.mui$', '') -ne (Split-Path $path -Leaf)) { wsL ('    original file name of this exe: ' + $orig) }
+  }
+}
+#endregion
+#region s7-network
+wsH '7. NETWORK'
+$procs = wsProcs
+function wsPN($procId) { $x = $procs[[int]$procId]; if ($x) { if ($x.ExecutablePath) { $x.ExecutablePath } else { $x.Name } } else { 'pid ' + $procId } }
+function wsPriv([string]$a) { $a -match '^(10\.|127\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|0\.0\.0\.0|\[?::|\[?fe80|\*)' }
+$ns = @(netstat -ano | Where-Object { $_ -match '^\s*TCP' } | ForEach-Object { $c = ($_.Trim() -split '\s+'); New-Object PSObject -Property @{L = $c[1]; R = $c[2]; S = $c[3]; P = $c[4] } })
+wsL 'Listening TCP ports (address | program):'
+foreach ($g in @($ns | Where-Object { $_.S -eq 'LISTENING' } | Sort-Object { [int](($_.L -split ':')[-1]) } -Unique)) { wsL ('  {0} | {1}' -f $g.L, (wsPN $g.P)) }
+$lp = @{}; foreach ($x in @($ns | Where-Object { $_.S -eq 'LISTENING' })) { $lp[($x.L -split ':')[-1]] = 1 }
+$live = @($ns | Where-Object { $_.S -ne 'LISTENING' -and $_.S -ne 'TIME_WAIT' -and $_.R -notmatch '^(127\.|\[::1\])' })
+$in = @($live | Where-Object { $lp.ContainsKey(($_.L -split ':')[-1]) -and $_.S -eq 'ESTABLISHED' })
+wsL 'Incoming connections to listening ports (port | program | count | from):'
+foreach ($g in @($in | Group-Object { ($_.L -split ':')[-1] + ' | ' + (wsPN $_.P) } | Sort-Object Count -Descending)) {
+  $src = @($g.Group | ForEach-Object { $_.R -replace ':\d+$', '' } | Group-Object | Sort-Object Count -Descending)
+  $pubIn = @($src | Where-Object { -not (wsPriv $_.Name) } | ForEach-Object { $_.Name })
+  wsL ('  {0} | {1} | {2} addresses: {3}{4}' -f $g.Name, $g.Count, $src.Count, ((@($src | Select-Object -First 8 | ForEach-Object { $_.Name + 'x' + $_.Count })) -join ' '), $(if ($src.Count -gt 8) { ' ...' } else { '' }))
+  if ($pubIn.Count) { wsL ('    from the internet: ' + ($pubIn -join ' ')) }
+}
+wsL 'Other connections (state | local | remote | program):'
+foreach ($c in @($live | Where-Object { $in -notcontains $_ } | Sort-Object S, R)) {
+  $pub = -not (wsPriv (($c.R -replace ':\d+$', '')))
+  wsL ('  {0} | {1} | {2}{3} | {4}' -f $c.S, $c.L, $c.R, $(if ($pub) { ' (internet)' } else { '' }), (wsPN $c.P))
+  if ($c.S -eq 'SYN_SENT') { wsW ('Repeated or failed outgoing connection attempt (SYN_SENT) to ' + $c.R + ' by ' + (wsPN $c.P)) }
+  elseif ($pub -and (wsUW (wsPN $c.P))) { wsW ('Program in a user-writable folder talks to the internet: ' + (wsPN $c.P) + ' -> ' + $c.R) }
+}
+wsL 'Shares (name | path | who has access):'
+foreach ($sh in @(Get-WmiObject Win32_Share)) {
+  $acl = @()
+  $ss = Get-WmiObject Win32_LogicalShareSecuritySetting -Filter ("Name='" + ($sh.Name -replace "'", "\'") + "'")
+  if ($ss) {
+    foreach ($ace in @($ss.GetSecurityDescriptor().Descriptor.DACL)) {
+      $r = switch ($ace.AccessMask) { 2032127 { 'Full' } 1245631 { 'Change' } 1179817 { 'Read' } default { [string]$ace.AccessMask } }
+      $who = if ($ace.Trustee.Domain) { $ace.Trustee.Domain + '\' + $ace.Trustee.Name } else { $ace.Trustee.Name }
+      $acl += ($who + ':' + $r)
+      if ($ace.Trustee.SIDString -eq 'S-1-1-0' -and $r -ne 'Read' -and $ace.AceType -eq 0) { wsW ('Share ' + $sh.Name + ' gives Everyone ' + $r) }
+    }
+  }
+  wsL ('  {0} | {1} | {2}' -f $sh.Name, $sh.Path, ($acl -join ', '))
+}
+wsL 'Drives this machine maps (net use):'; foreach ($x in @(net use 2>&1 | Where-Object { $_ -match '\\\\' })) { wsL ('  ' + $x.Trim()) }
+wsL 'Machines connected to this machine''s shares (net session):'; foreach ($x in @(net session 2>&1 | Where-Object { $_ -match '^\\\\' })) { wsL ('  ' + ($x -replace '\s+', ' ').Trim()) }
+foreach ($x in @(Get-Content "$env:SystemRoot\System32\drivers\etc\hosts" | Where-Object { $_ -match '^\s*[^#\s]' })) { wsL ('hosts file entry: ' + $x.Trim()) }
+#endregion
+#region s8-hunt
+wsH '8. HIDDEN ITEMS AND DLL SIDE-LOADING HUNT'
+$fso = New-Object -ComObject Scripting.FileSystemObject
+$normal = '^(\$Recycle\.Bin|System Volume Information|pagefile\.sys|hiberfil\.sys|swapfile\.sys|DumpStack\.log(\.tmp)?|Recovery|Boot|bootmgr|BOOTNXT|BOOTSECT\.BAK|Config\.Msi|MSOCache|Documents and Settings|ProgramData|\$WinREAgent|\$SysReset|\$Windows\.~(BT|WS)|\$GetCurrent|OneDriveTemp|\$AV_ASW|PerfLogs|Intel|AMD|NVIDIA|Windows\.old)$'
+foreach ($d in @(Get-WmiObject Win32_LogicalDisk -Filter 'DriveType=3 OR DriveType=2')) {
+  $root = $fso.GetFolder($d.DeviceID + '\'); if (-not $root) { continue }
+  $items = @(); foreach ($x in $root.SubFolders) { $items += $x }; foreach ($x in $root.Files) { $items += $x }
+  foreach ($x in $items) {
+    $n = [string]$x.Name; $hid = ($x.Attributes -band 6) -ne 0
+    $odd = $n -match '(?i)^RECYCLER|^autorun\.in[fi]$|\.lnk$' -or $n.Trim().Length -eq 0 -or $n.IndexOf([char]0xA0) -ge 0
+    if (($hid -and $n -notmatch $normal) -or $odd) {
+      $line = 'Drive root {0}\{1}  attr {2}  created {3}' -f $d.DeviceID, (wsM $n 80), $x.Attributes, (wsD $x.DateCreated)
+      if ($odd) { wsW ($line + '  <- typical of USB-spreading malware (fake recycle bin, blank-named folder, autorun, shortcut lure)') } else { wsL $line }
+    }
+  }
+}
+foreach ($x in @(Get-ChildItem 'C:\ProgramData' -Force | Where-Object { $_.PSIsContainer -and ($_.Attributes -band 2) })) { wsL ('Hidden folder in ProgramData: {0} (created {1})' -f $x.FullName, (wsD $x.CreationTime)) }
+$roots = @('C:\ProgramData', 'C:\Users\Public', 'C:\Windows\Temp') + @($profiles | ForEach-Object { $_ + '\AppData\Roaming'; $_ + '\AppData\Local' })
+$skip = '(?i)\\(Microsoft|Packages|Google\\Chrome\\User Data|Mozilla\\Firefox\\Profiles|Package Cache|WindowsApps|assembly|NVIDIA Corporation)$'
+$q = New-Object System.Collections.Queue; foreach ($r in $roots) { if (Test-Path -LiteralPath $r) { $q.Enqueue(@($r, 0)) } }
+$seen = 0; $found = 0; $WsT8 = Get-Date
+while ($q.Count -and ((Get-Date) - $WsT8).TotalSeconds -lt 180 -and $seen -lt 30000) {
+  $it = $q.Dequeue(); $dir = $it[0]; $seen++
+  try { $files = [IO.Directory]::GetFiles($dir) } catch { continue }
+  $exes = @($files | Where-Object { $_ -match '(?i)\.exe$' }); $dlls = @($files | Where-Object { $_ -match '(?i)\.dll$' })
+  if ($exes.Count -and $dlls.Count -and $files.Count -le 40) {
+    $sexe = @($exes | Where-Object { (wsSig $_) -like 'Valid*' }); $udll = @($dlls | Where-Object { (wsSig $_) -notlike 'Valid*' })
+    if ($sexe.Count -and $udll.Count -and $found -lt 30) {
+      $found++
+      wsW ('Signed program next to unsigned DLL in ' + $dir + ': ' + (($sexe | ForEach-Object { Split-Path $_ -Leaf }) -join ',') + ' + ' + (($udll | ForEach-Object { Split-Path $_ -Leaf }) -join ','))
+    }
+  }
+  if ($it[1] -lt 3) { try { foreach ($s in [IO.Directory]::GetDirectories($dir)) { if ($s -notmatch $skip -and ([int]([IO.File]::GetAttributes($s)) -band 1024) -eq 0) { $q.Enqueue(@($s, ($it[1] + 1))) } } } catch { } }
+}
+wsL ('Side-loading hunt: {0} folders checked{1}' -f $seen, $(if ($q.Count) { ' (stopped early: time or size limit)' } else { '' }))
+#endregion
+#region finish
+wsH 'SUMMARY OF WARNINGS'
+if ($WsWarn.Count) { foreach ($w in $WsWarn) { wsL (' - ' + $w) } } else { wsL ' (none)' }
+wsL ('Finished in ' + [int]((Get-Date) - $WsT0).TotalSeconds + ' s. A warning is a lead to check, not proof of infection.')
+if (-not $WsNoSave) {
+  $f = Join-Path $env:TEMP ('ws-' + $env:COMPUTERNAME + '-' + (Get-Date).ToString('yyyyMMdd-HHmmss') + '.txt')
+  $WsOut | Out-File -FilePath $f -Encoding UTF8
+  wsL ('Report saved: ' + $f)
+}
+$WsOut
+#endregion
+}
