@@ -7,7 +7,7 @@
 # Signature checks open files; an antivirus with real-time protection scans them and may quarantine what it finds.
 & {
 #region common
-$WsVer = '2026.12.08-2'
+$WsVer = '2026.12.08-3'
 $ErrorActionPreference = 'SilentlyContinue'
 $WsT0 = Get-Date
 $WsOut = New-Object System.Collections.ArrayList
@@ -115,7 +115,24 @@ if (Get-Command Get-MpComputerStatus) {
       wsW ('Defender detection {0} {1} action {2}: {3}' -f (wsD $t.InitialDetectionTime), $nm, $t.ThreatStatusID, (wsM (($t.Resources) -join ' ; ') 200))
     }
   }
-} else { wsL 'Defender cmdlets not available' }
+} else { wsL 'Defender cmdlets not available (older Windows)' }
+$am = 'HKLM:\SOFTWARE\Microsoft\Microsoft Antimalware'
+if (Test-Path $am) {
+  $rtp = (Get-ItemProperty ($am + '\Real-Time Protection')).DisableRealtimeMonitoring
+  $su = Get-ItemProperty ($am + '\Signature Updates'); $sd = $null
+  if ($su.SignaturesLastUpdated -is [byte[]]) { try { $sd = [datetime]::FromFileTime([BitConverter]::ToInt64($su.SignaturesLastUpdated, 0)) } catch { } }
+  wsL ('Microsoft Antimalware (SCEP/MSE): real-time {0}, signatures {1} {2}' -f $(if ($rtp -eq 1) { 'OFF' } else { 'on' }), $su.AVSignatureVersion, (wsD $sd))
+  if ($rtp -eq 1) { wsW 'Microsoft Antimalware real-time protection is OFF' }
+  if ($sd -and $sd -lt (Get-Date).AddDays(-7)) { wsW ('Microsoft Antimalware signatures are from ' + (wsD $sd) + ' (older than 7 days)') }
+  foreach ($k in 'Paths', 'Processes', 'Extensions') {
+    $ex = Get-Item ($am + '\Exclusions\' + $k)
+    if ($ex) { foreach ($v in @($ex.GetValueNames())) { if ($v) { wsL ('  Antimalware exclusion (' + $k + '): ' + $v) } } }
+  }
+}
+$avRx = '(?i)WinDefend|MsMpSvc|Microsoft Antimalware|Security Essentials|ekrn|ESET|\bavp\b|Kaspersky|Bkav|Symantec|SepMasterService|McAfee|mfemms|Sophos|Avast Antivirus|\bAVG\b|Trend Micro|ntrtscan|Bitdefender|vsserv|CylanceSvc|SentinelAgent|CSFalconService|MBAMService|Malwarebytes|360rp|ZhuDongFangYu|Panda|F-Secure|Norton|WRSVC|Webroot'
+$avs = @(Get-WmiObject Win32_Service | Where-Object { ($_.Name + ' ' + $_.DisplayName) -match $avRx })
+foreach ($v in $avs) { wsL ('Antivirus service: {0} ({1}) [{2}/{3}]' -f $v.DisplayName, $v.Name, $v.State, $v.StartMode) }
+if (-not @($avs | Where-Object { $_.State -eq 'Running' }).Count) { wsW 'No running antivirus service found' }
 foreach ($av in @(Get-WmiObject -Namespace root\SecurityCenter2 -Class AntiVirusProduct)) {
   $st = [int]$av.productState
   wsL ('Antivirus registered: {0}  state 0x{1:X6} ({2}, {3})' -f $av.displayName, $st, $(if ($st -band 0x1000) { 'on' } else { 'off' }), $(if ($st -band 0x10) { 'outdated' } else { 'up to date' }))
@@ -151,6 +168,10 @@ foreach ($ln in 'Security', 'System', 'Application', 'Windows PowerShell', 'Micr
   $days = if ($old) { [math]::Round(((Get-Date) - $old).TotalDays, 1) } else { 0 }
   wsL ('Log {0}: max {1} MB, {2} records, oldest {3} ({4} days), mode {5}, enabled {6}' -f $ln, [math]::Round($l.MaximumSizeInBytes / 1MB), $l.RecordCount, (wsD $old), $days, $l.LogMode, $l.IsEnabled)
   if ($ln -eq 'Security' -and $days -lt 30) { wsW ('Security log keeps only ' + $days + ' days') }
+  if ($old -and $days -lt 1) {
+    $top = @(Get-WinEvent -LogName $ln -MaxEvents 3000 | Group-Object Id | Sort-Object Count -Descending | Select-Object -First 4 | ForEach-Object { 'event ' + $_.Name + ' x' + $_.Count })
+    wsL ('  what fills it (last 3000 events): ' + ($top -join ', '))
+  }
 }
 foreach ($a in @(@('Logon', '{0CCE9215-69AE-11D9-BED3-505054503030}'), @('Process creation', '{0CCE922B-69AE-11D9-BED3-505054503030}'))) {
   $o = @(auditpol /get /subcategory:$($a[1]) 2>$null | Where-Object { $_ -match '\S' }) | Select-Object -Last 1
