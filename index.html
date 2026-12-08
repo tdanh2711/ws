@@ -5,9 +5,10 @@
 #   [Net.ServicePointManager]::SecurityProtocol=3072; iex (New-Object Net.WebClient).DownloadString('https://tdanh2711.github.io/ws/')
 # It only reads. It saves one copy of the report in %TEMP% unless $WsNoSave=1 is set first.
 # Signature checks open files; an antivirus with real-time protection scans them and may quarantine what it finds.
+# To skip them (no file is opened), set $WsNoSig=1 first:  $WsNoSig=1; irm tdanh2711.github.io/ws | iex
 & {
 #region common
-$WsVer = '2026.12.08-3'
+$WsVer = '2026.12.08-6'
 $ErrorActionPreference = 'SilentlyContinue'
 $WsT0 = Get-Date
 $WsOut = New-Object System.Collections.ArrayList
@@ -28,7 +29,7 @@ function wsM([string]$s, [int]$n = 220) {
 }
 function wsD($d) { if ($d) { try { ([datetime]$d).ToString('yyyy-MM-dd HH:mm') } catch { [string]$d } } else { '-' } }
 function wsWmiD($o, $v) { if ($v) { try { $o.ConvertToDateTime($v).ToString('yyyy-MM-dd HH:mm') } catch { '-' } } else { '-' } }
-function wsUW([string]$p) { $p -match '(?i)\\(ProgramData|AppData|Temp|Users\\Public|Downloads|RECYCLER[^\\]*|\$Recycle\.Bin|Perflogs)\\' }
+function wsUW([string]$p) { ($p -match '(?i)\\(ProgramData|AppData|Temp|Users\\Public|Downloads|RECYCLER[^\\]*|\$Recycle\.Bin|Perflogs)\\') -and ($p -notmatch '(?i)\\ProgramData\\Microsoft\\Windows Defender\\Platform\\|\\AppData\\Local\\Microsoft\\OneDrive\\') }
 function wsExe([string]$cmd) {
   if (-not $cmd) { return '' }
   $c = [Environment]::ExpandEnvironmentVariables($cmd.Trim())
@@ -38,6 +39,7 @@ function wsExe([string]$cmd) {
 }
 function wsSig([string]$p) {
   if (-not $p) { return '-' }
+  if ($WsNoSig) { return 'not checked' }
   if ($WsSigCache.ContainsKey($p)) { return $WsSigCache[$p] }
   $r = 'missing'
   if (Test-Path -LiteralPath $p -PathType Leaf) {
@@ -110,9 +112,10 @@ if (Get-Command Get-MpComputerStatus) {
     if ($mp.AntivirusSignatureLastUpdated -and $mp.AntivirusSignatureLastUpdated -lt (Get-Date).AddDays(-7)) { wsW 'Defender signatures are older than 7 days' }
     $pref = Get-MpPreference
     foreach ($x in @($pref.ExclusionPath) + @($pref.ExclusionProcess) + @($pref.ExclusionExtension)) { if ($x) { wsL ('  Defender exclusion: ' + $x) } }
-    foreach ($t in @(Get-MpThreatDetection | Sort-Object InitialDetectionTime -Descending | Select-Object -First 15)) {
-      $nm = (Get-MpThreat | Where-Object { $_.ThreatID -eq $t.ThreatID } | Select-Object -First 1).ThreatName
-      wsW ('Defender detection {0} {1} action {2}: {3}' -f (wsD $t.InitialDetectionTime), $nm, $t.ThreatStatusID, (wsM (($t.Resources) -join ' ; ') 200))
+    # one line per threat and file: newest time, how many times
+    foreach ($g in @(Get-MpThreatDetection | Sort-Object InitialDetectionTime -Descending | Group-Object { [string]$_.ThreatID + '|' + (($_.Resources) -join ' ; ') } | Select-Object -First 12)) {
+      $t = $g.Group[0]; $nm = (Get-MpThreat | Where-Object { $_.ThreatID -eq $t.ThreatID } | Select-Object -First 1).ThreatName
+      wsW ('Defender detection {0} {1} action {2} x{3}: {4}' -f (wsD $t.InitialDetectionTime), $nm, $t.ThreatStatusID, $g.Count, (wsM (($t.Resources) -join ' ; ') 200))
     }
   }
 } else { wsL 'Defender cmdlets not available (older Windows)' }
@@ -180,13 +183,28 @@ foreach ($a in @(@('Logon', '{0CCE9215-69AE-11D9-BED3-505054503030}'), @('Proces
 $cl = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit').ProcessCreationIncludeCmdLine_Enabled
 $sb = (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging').EnableScriptBlockLogging
 wsL ('Command line in 4688: {0}; PowerShell script block logging: {1}' -f [int]$cl, [int]$sb)
-wsL 'Failed logons, last 7 days (account | source | count):'
-$fl = @(Get-WinEvent -FilterHashtable @{LogName = 'Security'; Id = 4625; StartTime = (Get-Date).AddDays(-7) } -MaxEvents 20000)
-foreach ($g in @($fl | Group-Object { $_.Properties[5].Value + ' | ' + $_.Properties[19].Value } | Sort-Object Count -Descending | Select-Object -First 15)) { wsL ('  ' + $g.Name + ' | ' + $g.Count) }
-if ($fl.Count -ge 100) { wsW ($fl.Count.ToString() + ' failed logons in 7 days') }
-wsL 'Remote Desktop logons (4624 type 10), last 30 days (account | source | count):'
-$xp = "*[System[(EventID=4624) and TimeCreated[timediff(@SystemTime) <= 2592000000]]] and *[EventData[Data[@Name='LogonType']='10']]"
-foreach ($g in @(Get-WinEvent -LogName Security -FilterXPath $xp -MaxEvents 5000 | Group-Object { $_.Properties[5].Value + ' | ' + $_.Properties[18].Value } | Sort-Object Count -Descending | Select-Object -First 15)) { wsL ('  ' + $g.Name + ' | ' + $g.Count) }
+# Newest Security events only (at most 20000 or 60 s), read without message text: a filtered query scans the whole log, which takes
+# minutes on a large or flooded log.
+$fail = @{}; $rdp = @{}; $nf = 0; $nr = 0; $since = $null; $t3 = Get-Date
+try {
+  $sq = New-Object Diagnostics.Eventing.Reader.EventLogQuery('Security', [Diagnostics.Eventing.Reader.PathType]'LogName')
+  $sq.ReverseDirection = $true
+  $sr = New-Object Diagnostics.Eventing.Reader.EventLogReader($sq)
+  while ($nr -lt 20000 -and ((Get-Date) - $t3).TotalSeconds -lt 60) {
+    $e = $sr.ReadEvent(); if (-not $e) { break }
+    $nr++; $since = $e.TimeCreated
+    if ($e.Id -eq 4625) { $nf++; $k = [string]$e.Properties[5].Value + ' | ' + $e.Properties[19].Value; $fail[$k] = 1 + $fail[$k] }
+    elseif ($e.Id -eq 4624 -and [string]$e.Properties[8].Value -eq '10') { $k = [string]$e.Properties[5].Value + ' | ' + $e.Properties[18].Value; $rdp[$k] = 1 + $rdp[$k] }
+    $e.Dispose()
+  }
+  $sr.Dispose()
+} catch { wsL ('Security log could not be read: ' + $_.Exception.Message) }
+wsL ('Newest {0} Security events read, back to {1}:' -f $nr, (wsD $since))
+wsL ('Failed logons (4625): {0} (account | source | count):' -f $nf)
+foreach ($g in @($fail.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 15)) { wsL ('  ' + $g.Name + ' | ' + $g.Value) }
+if ($nf -ge 100) { wsW ($nf.ToString() + ' failed logons since ' + (wsD $since)) }
+wsL 'Remote Desktop logons (4624 type 10) (account | source | count):'
+foreach ($g in @($rdp.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 15)) { wsL ('  ' + $g.Name + ' | ' + $g.Value) }
 #endregion
 #region s4-remote
 wsH '4. SESSIONS AND REMOTE-ACCESS TOOLS'
@@ -265,8 +283,11 @@ foreach ($g in @((wsProcs).Values | Where-Object { $_.ExecutablePath -and $_.Exe
   wsL ('{0} | {1} | {2} | {3}' -f $path, $sig, $pids, (wsM $first.CommandLine 160))
   if (wsUW $path) {
     $dir = Split-Path $path
-    $bad = @(Get-ChildItem -LiteralPath $dir -Force -Filter *.dll | Where-Object { (wsSig $_.FullName) -notlike 'Valid*' } | ForEach-Object { $_.Name })
-    $orig = (Get-Item -LiteralPath $path).VersionInfo.OriginalFilename
+    $bad = @(); $orig = $null
+    if (-not $WsNoSig) {
+      $bad = @(Get-ChildItem -LiteralPath $dir -Force -Filter *.dll | Where-Object { (wsSig $_.FullName) -notlike 'Valid*' } | ForEach-Object { $_.Name })
+      $orig = (Get-Item -LiteralPath $path).VersionInfo.OriginalFilename
+    }
     if ($path -match '(?i)\\AppData\\Local\\Apps\\2\.0\\') { wsL '    (ClickOnce application: installed per user by design)' }
     else { wsW ('Program running from a user-writable folder (' + $sig + '): ' + $path) }
     if ($bad.Count -and $sig -like 'Valid*') { wsW ('Possible DLL side-loading: signed ' + (Split-Path $path -Leaf) + ' next to unsigned ' + ($bad -join ', ')) }
@@ -336,7 +357,7 @@ foreach ($d in @(Get-WmiObject Win32_LogicalDisk -Filter 'DriveType=3 OR DriveTy
 foreach ($x in @(Get-ChildItem 'C:\ProgramData' -Force | Where-Object { $_.PSIsContainer -and ($_.Attributes -band 2) })) { wsL ('Hidden folder in ProgramData: {0} (created {1})' -f $x.FullName, (wsD $x.CreationTime)) }
 $roots = @('C:\ProgramData', 'C:\Users\Public', 'C:\Windows\Temp') + @($profiles | ForEach-Object { $_ + '\AppData\Roaming'; $_ + '\AppData\Local' })
 $skip = '(?i)\\(Microsoft|Packages|Google\\Chrome\\User Data|Mozilla\\Firefox\\Profiles|Package Cache|WindowsApps|assembly|NVIDIA Corporation)$'
-$q = New-Object System.Collections.Queue; foreach ($r in $roots) { if (Test-Path -LiteralPath $r) { $q.Enqueue(@($r, 0)) } }
+$q = New-Object System.Collections.Queue; foreach ($r in $roots) { if (-not $WsNoSig -and (Test-Path -LiteralPath $r)) { $q.Enqueue(@($r, 0)) } }
 $seen = 0; $found = 0; $WsT8 = Get-Date
 while ($q.Count -and ((Get-Date) - $WsT8).TotalSeconds -lt 180 -and $seen -lt 30000) {
   $it = $q.Dequeue(); $dir = $it[0]; $seen++
@@ -351,7 +372,8 @@ while ($q.Count -and ((Get-Date) - $WsT8).TotalSeconds -lt 180 -and $seen -lt 30
   }
   if ($it[1] -lt 3) { try { foreach ($s in [IO.Directory]::GetDirectories($dir)) { if ($s -notmatch $skip -and ([int]([IO.File]::GetAttributes($s)) -band 1024) -eq 0) { $q.Enqueue(@($s, ($it[1] + 1))) } } } catch { } }
 }
-wsL ('Side-loading hunt: {0} folders checked{1}' -f $seen, $(if ($q.Count) { ' (stopped early: time or size limit)' } else { '' }))
+if ($WsNoSig) { wsL 'Side-loading hunt skipped: signatures are not checked ($WsNoSig is set)' }
+else { wsL ('Side-loading hunt: {0} folders checked{1}' -f $seen, $(if ($q.Count) { ' (stopped early: time or size limit)' } else { '' })) }
 #endregion
 #region finish
 wsH 'SUMMARY OF WARNINGS'
