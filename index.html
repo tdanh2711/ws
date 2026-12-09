@@ -8,7 +8,7 @@
 # To skip them (no file is opened), set $WsNoSig=1 first:  $WsNoSig=1; irm tdanh2711.github.io/ws | iex
 & {
 #region common
-$WsVer = '2026.12.08-6'
+$WsVer = '2026.12.09-4'
 $ErrorActionPreference = 'SilentlyContinue'
 $WsT0 = Get-Date
 $WsOut = New-Object System.Collections.ArrayList
@@ -67,7 +67,7 @@ function wsTail([string]$f, [int]$n) {
     $l = @($all -split "`r?`n" | Where-Object { $_.Trim() }); if ($l.Count -gt $n) { $l = $l[($l.Count - $n)..($l.Count - 1)] }; $l
   } catch { @('cannot read: ' + $_.Exception.Message) }
 }
-$profiles = @(Get-ChildItem 'C:\Users' -Force | Where-Object { $_.PSIsContainer } | ForEach-Object { $_.FullName })
+$profiles = @(Get-ChildItem 'C:\Users' -Force | Where-Object { $_.PSIsContainer -and ([int]$_.Attributes -band 1024) -eq 0 } | ForEach-Object { $_.FullName })
 $WsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 wsL ('ws.ps1 ' + $WsVer + '  read-only Windows survey  ' + (Get-Date).ToString('yyyy-MM-dd HH:mm:ss zzz'))
 if (-not $WsAdmin) { wsW 'Not running as Administrator: many checks below will be empty or partial.' }
@@ -354,7 +354,7 @@ foreach ($d in @(Get-WmiObject Win32_LogicalDisk -Filter 'DriveType=3 OR DriveTy
     }
   }
 }
-foreach ($x in @(Get-ChildItem 'C:\ProgramData' -Force | Where-Object { $_.PSIsContainer -and ($_.Attributes -band 2) })) { wsL ('Hidden folder in ProgramData: {0} (created {1})' -f $x.FullName, (wsD $x.CreationTime)) }
+foreach ($x in @(Get-ChildItem 'C:\ProgramData' -Force | Where-Object { $_.PSIsContainer -and ($_.Attributes -band 2) -and ([int]$_.Attributes -band 1024) -eq 0 })) { wsL ('Hidden folder in ProgramData: {0} (created {1})' -f $x.FullName, (wsD $x.CreationTime)) }
 $roots = @('C:\ProgramData', 'C:\Users\Public', 'C:\Windows\Temp') + @($profiles | ForEach-Object { $_ + '\AppData\Roaming'; $_ + '\AppData\Local' })
 $skip = '(?i)\\(Microsoft|Packages|Google\\Chrome\\User Data|Mozilla\\Firefox\\Profiles|Package Cache|WindowsApps|assembly|NVIDIA Corporation)$'
 $q = New-Object System.Collections.Queue; foreach ($r in $roots) { if (-not $WsNoSig -and (Test-Path -LiteralPath $r)) { $q.Enqueue(@($r, 0)) } }
@@ -374,6 +374,109 @@ while ($q.Count -and ((Get-Date) - $WsT8).TotalSeconds -lt 180 -and $seen -lt 30
 }
 if ($WsNoSig) { wsL 'Side-loading hunt skipped: signatures are not checked ($WsNoSig is set)' }
 else { wsL ('Side-loading hunt: {0} folders checked{1}' -f $seen, $(if ($q.Count) { ' (stopped early: time or size limit)' } else { '' })) }
+#endregion
+#region s9-worm
+wsH '9. FILE-RENAMING WORM TRACES (original hidden as v<name>, empty v*.ico markers; names and attributes only)'
+$wr = @('C:\Users'); foreach ($d in @(Get-WmiObject Win32_LogicalDisk -Filter 'DriveType=3 OR DriveType=2')) { if ($d.DeviceID -ne 'C:') { $wr += ($d.DeviceID + '\') } }
+$wskip = '(?i)^[A-Z]:\\(Windows|Program Files( \(x86\))?|ProgramData|\$Recycle\.Bin|System Volume Information)$|\\AppData\\Local\\(Microsoft|Packages|Temp)$|\\node_modules$|\\\.git$'
+$wq = New-Object System.Collections.Queue; foreach ($r in $wr) { if (Test-Path -LiteralPath $r) { $wq.Enqueue(@($r, 0)) } }
+$wn = 0; $wren = 0; $wico = 0; $wnew = $null; $wmk = $null; $wdirs = New-Object System.Collections.ArrayList; $wt = Get-Date
+while ($wq.Count -and ((Get-Date) - $wt).TotalSeconds -lt 90 -and $wn -lt 30000) {
+  $it = $wq.Dequeue(); $dir = $it[0]; $wn++
+  try { $fs = (New-Object IO.DirectoryInfo($dir)).GetFiles() } catch { continue }
+  # a renamed file keeps the original's creation time (renamed after it); a marker is created by the worm (when it ran)
+  $r1 = 0; $i1 = 0; $ex = @(); $dn = $null; $dm = $null
+  foreach ($f in $fs) {
+    $n = $f.Name
+    if ($n.Length -gt 1 -and $n.StartsWith('v')) {
+      if ($n.EndsWith('.ico') -and $f.Length -eq 0) { $i1++; if ($null -eq $dm -or $f.CreationTime -gt $dm) { $dm = $f.CreationTime } }
+      elseif (([int]$f.Attributes -band 6) -eq 6) { $r1++; if ($ex.Count -lt 3) { $ex += $n }; if ($null -eq $dn -or $f.CreationTime -gt $dn) { $dn = $f.CreationTime } }
+    }
+  }
+  if ($r1 -or $i1) {
+    $wren += $r1; $wico += $i1
+    if ($dn -and ($null -eq $wnew -or $dn -gt $wnew)) { $wnew = $dn }; if ($dm -and ($null -eq $wmk -or $dm -gt $wmk)) { $wmk = $dm }
+    if ($wdirs.Count -lt 10) { [void]$wdirs.Add(('  {0}: {1} hidden+system v-files {2} (originals up to {3}), {4} empty v*.ico (newest {5})' -f $dir, $r1, (wsM ($ex -join ', ') 110), (wsD $dn), $i1, (wsD $dm))) }
+  }
+  if ($it[1] -lt 6) { try { foreach ($s in [IO.Directory]::GetDirectories($dir)) { if ($s -notmatch $wskip -and ([int]([IO.File]::GetAttributes($s)) -band 1024) -eq 0) { $wq.Enqueue(@($s, ($it[1] + 1))) } } } catch { } }
+}
+foreach ($x in $wdirs) { wsL $x }
+if ($wren -or $wico) { wsW ('Traces of a file-renaming worm (Grenam/VRENAME type): ' + $wren + ' hidden+system files named v<name>, ' + $wico + ' empty v*.ico markers; renamed originals created up to ' + (wsD $wnew) + ' (renamed after that), newest marker ' + (wsD $wmk) + ' (old ones can come with copied data)') }
+wsL ('Worm trace scan: {0} folders under C:\Users and the other local drives{1}' -f $wn, $(if ($wq.Count) { ' (stopped early: time or size limit)' } else { '' }))
+#endregion
+#region s10-personal
+wsH '10. PERSONAL USE (games, emulators, video, cracks, VPN, crypto, proxyware): installed, folders, shortcuts, running, run history'
+$WsCats = @(
+  @('crack/hack', 'classmeow|cheat ?engine|defender ?control|(?<![a-z])dcontrol|kmspico|kmseldi|autokms|kms ?auto|autopico|(?<![a-z])aact(?![a-z])|(?<![a-z])oinstall|(?<![a-z])crack|(?<![a-z-])keygen|samfw|3utools|3ujailbreak|aio[ _-]?tools'),
+  @('game', 'league ?of ?legends|leagueclient|riot ?(client|games|vanguard)|crossfire|cfgame|fifa|fc ?online|garena|maple ?story|nexon|dragonica|vo ?lam|jxonline|zingplay|warcraft|(?<![a-z])war3|(?<![a-z])mame(32)?(?![a-z])|red ?alert|(?<![a-z])steam(\.exe|apps|(?![a-z]))|epic ?games|pubg|roblox|minecraft|audition(?! ?cc)|gunny|pikachu|battlefield|play ?together|genshin|valorant|free ?fire'),
+  @('android emulator', 'ldplayer|dnplayer|ldmulti|leidian|ld9box|ldvbox|bluestacks|hd-player|mumu|(?<![a-z])nemu|noxplayer|(?<![a-z])nox\.exe|(?<![a-z])memu|gameloop|androidemulator'),
+  @('video/streaming', 'youwee|capcut|jianying|premiere|tiktok ?live|tiktok\.exe|obs64|obs32|obs[ -]studio|streamlabs|voice ?studio|yt-?dlp|4k ?video ?downloader'),
+  @('VPN', 'urban ?-?vpn|cloudflare warp|warp-svc|protonvpn|proton vpn|1clickvpn|rav ?vpn|psiphon|ultrasurf|hotspot ?shield'),
+  @('crypto', 'metamask|ronin wallet|trust wallet|xmrig|nicehash|(?<![a-z])miner\.exe'),
+  @('proxyware/adware', 'infatica|honeygain|peer2profit|packetstream|earnapp|pawns|pc ?app ?store|pcappstore|reasonlabs|iobit'),
+  @('torrent/download', 'utorrent|bittorrent|qbittorrent|idman|internet download manager')
+)
+$pu = @{}
+function wsPU([string]$label, [string]$text, [string]$src) {
+  foreach ($c in $WsCats) {
+    if ($text -match $c[1]) {
+      if (-not $pu.ContainsKey($c[0])) { $pu[$c[0]] = New-Object System.Collections.ArrayList }
+      $k = (wsM $label 80) + ' | ' + $src
+      if (-not $pu[$c[0]].Contains($k)) { [void]$pu[$c[0]].Add($k) }
+      return
+    }
+  }
+}
+$uk = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*')
+foreach ($u in @(Get-ChildItem Registry::HKEY_USERS)) { $uk += ('Registry::' + $u.Name + '\Software\Microsoft\Windows\CurrentVersion\Uninstall\*') }
+foreach ($k in $uk) { foreach ($a in @(Get-ItemProperty $k)) { if ($a.DisplayName) { wsPU $a.DisplayName $a.DisplayName ('installed ' + $a.InstallDate) } } }
+$pd = @('C:\', $env:ProgramFiles, ${env:ProgramFiles(x86)}, 'C:\ProgramData', 'C:\Users\Public\Desktop')
+foreach ($p in $profiles) { $pd += ($p + '\Desktop'); $pd += ($p + '\AppData\Local'); $pd += ($p + '\AppData\Roaming'); $pd += ($p + '\AppData\Local\Programs') }
+foreach ($p in $pd) { if ($p -and (Test-Path -LiteralPath $p)) { foreach ($x in @(Get-ChildItem -LiteralPath $p -Force)) { wsPU $x.FullName $x.Name ('changed ' + (wsD $x.LastWriteTime)) } } }
+foreach ($x in @((wsProcs).Values)) { wsPU ([string]$x.ExecutablePath + ' ' + $x.Name) ([string]$x.Name + ' ' + $x.ExecutablePath) 'RUNNING NOW' }
+foreach ($x in @(Get-WmiObject Win32_Service)) { wsPU $x.DisplayName ($x.Name + ' ' + $x.DisplayName + ' ' + $x.PathName) ('service ' + $x.State + '/' + $x.StartMode) }
+foreach ($f in @(Get-ChildItem ($env:SystemRoot + '\Prefetch') -Filter *.pf -Force)) { $n = $f.Name -replace '-[0-9A-F]{8}\.pf$', ''; wsPU $n $n ('ran, last ' + (wsD $f.LastWriteTime) + ', first seen ' + (wsD $f.CreationTime)) }
+$any = $false
+foreach ($c in $WsCats) {
+  if (-not $pu.ContainsKey($c[0])) { continue }
+  $any = $true; $l = $pu[$c[0]]
+  wsW ('Personal-use software (' + $c[0] + '): ' + $l.Count + ' trace(s), see section 10')
+  foreach ($x in @($l | Select-Object -First 12)) { wsL ('    ' + $x) }
+  if ($l.Count -gt 12) { wsL ('    ... ' + ($l.Count - 12) + ' more') }
+}
+if (-not $any) { wsL 'No known game, emulator, crack, VPN, crypto, proxyware or torrent trace.' }
+$acc = @{}; $since = (Get-Date).AddDays(-30)
+foreach ($e in @(Get-WinEvent -FilterHashtable @{LogName = 'Application'; ProviderName = 'chromoting'; StartTime = $since } -MaxEvents 3000)) {
+  $m = [string]$e.Message; if (-not $m) { $m = (@($e.Properties | ForEach-Object { $_.Value }) -join ' ') }
+  if ($m -match '([\w.+-]{2})[\w.+-]*@([\w.-]+)') {
+    $a = $Matches[1] + '***@' + $Matches[2]; $ip = ''; if ($m -match 'ip=\W*(\d{1,3}(\.\d{1,3}){3})') { $ip = $Matches[1] }
+    if (-not $acc.ContainsKey($a)) { $acc[$a] = @(0, $e.TimeCreated, @{}) }
+    $acc[$a][0]++; if ($e.TimeCreated -gt $acc[$a][1]) { $acc[$a][1] = $e.TimeCreated }; if ($ip) { $acc[$a][2][$ip] = 1 }
+  }
+}
+foreach ($a in $acc.Keys) {
+  wsW ('Chrome Remote Desktop used in the last 30 days by ' + $a + ': ' + $acc[$a][0] + ' events, last ' + (wsD $acc[$a][1]) + ', from ' + ((@($acc[$a][2].Keys) | Select-Object -First 5) -join ','))
+}
+$days = @{}
+function wsDay($t) { $days[$t.ToString('MM-dd')] = 1; $days[$t.ToString('MM-dd') + '/' + $t.Hour] = 1 }
+foreach ($e in @(Get-WinEvent -FilterHashtable @{LogName = 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational'; Id = 21, 22, 25; StartTime = $since } -MaxEvents 5000)) { wsDay $e.TimeCreated }
+foreach ($e in @(Get-WinEvent -FilterHashtable @{LogName = 'System'; Id = 1, 12, 42; StartTime = $since } -MaxEvents 5000 | Where-Object { $_.Id -ne 1 -or $_.ProviderName -match 'Power-Troubleshooter' })) { wsDay $e.TimeCreated }
+# Security logons (interactive, unlock, remote, cached) and unlocks, newest first, at most 30000 events or 40 s
+$nr = 0; $back = $null; $t3 = Get-Date
+try {
+  $sq = New-Object Diagnostics.Eventing.Reader.EventLogQuery('Security', [Diagnostics.Eventing.Reader.PathType]'LogName'); $sq.ReverseDirection = $true
+  $sr = New-Object Diagnostics.Eventing.Reader.EventLogReader($sq)
+  while ($nr -lt 30000 -and ((Get-Date) - $t3).TotalSeconds -lt 40) {
+    $e = $sr.ReadEvent(); if (-not $e) { break }
+    $nr++; $back = $e.TimeCreated; if ($back -lt $since) { $e.Dispose(); break }
+    if ($e.Id -eq 4801 -or ($e.Id -eq 4624 -and @(2, 7, 10, 11) -contains [int]$e.Properties[8].Value -and [string]$e.Properties[5].Value -notmatch '^(DWM-|UMFD-)')) { wsDay $back }
+    $e.Dispose()
+  }
+  $sr.Dispose()
+} catch { }
+$line = ''; for ($h = 0; $h -lt 24; $h++) { $n = @($days.Keys | Where-Object { $_ -like ('*/' + $h) }).Count; $line += ('{0:D2}h:{1} ' -f $h, $n) }
+wsL ('Logon, unlock, session and wake events, last 30 days (Security read back to ' + (wsD $back) + '; a machine left logged on shows few): ' + @($days.Keys | Where-Object { $_ -notlike '*/*' }).Count + ' days with activity. Days with activity in each hour:')
+wsL ('  ' + $line.Trim())
 #endregion
 #region finish
 wsH 'SUMMARY OF WARNINGS'
