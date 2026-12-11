@@ -10,7 +10,7 @@
 # private key that matches $WsKey below can read it: a random AES-256-CBC key and an HMAC-SHA256 key, wrapped with RSA-OAEP.
 & {
 #region common
-$WsVer = '2026.12.11-1'
+$WsVer = '2026.12.12-2'
 $ErrorActionPreference = 'SilentlyContinue'
 $WsT0 = Get-Date
 $WsOut = New-Object System.Collections.ArrayList
@@ -479,6 +479,81 @@ try {
 $line = ''; for ($h = 0; $h -lt 24; $h++) { $n = @($days.Keys | Where-Object { $_ -like ('*/' + $h) }).Count; $line += ('{0:D2}h:{1} ' -f $h, $n) }
 wsL ('Logon, unlock, session and wake events, last 30 days (Security read back to ' + (wsD $back) + '; a machine left logged on shows few): ' + @($days.Keys | Where-Object { $_ -notlike '*/*' }).Count + ' days with activity. Days with activity in each hour:')
 wsL ('  ' + $line.Trim())
+#endregion
+#region s11-db
+wsH '11. DATABASES: engines, ports and security settings read from configuration files (no database login)'
+$dbs = @(Get-WmiObject Win32_Service | Where-Object { ($_.Name + ' ' + $_.PathName) -match '(?i)postgres|pg_ctl|sqlservr|MSSQL\$|MSSQLSERVER|oracle|tnslsnr|mysqld|mariadb|mongod|fbserver|fbguard|firebird|db2sys|sybase|dataserver|redis-server|informix|elasticsearch|SQLANYs|dbsrv\d' })
+foreach ($s in $dbs) { wsL ('Database service: {0} [{1}/{2}] as {3} | {4}' -f $s.Name, $s.State, $s.StartMode, $s.StartName, (wsM $s.PathName 170)) }
+$dpr = @{}; foreach ($p in @(Get-Process)) { $dpr[$p.Id] = $p.ProcessName }
+foreach ($l in @(netstat -ano)) {
+  if ($l -match '^\s*TCP\s+(\S+):(\d+)\s+\S+\s+LISTENING\s+(\d+)') {
+    $la = $Matches[1]; $lp = $Matches[2]; $li = [int]$Matches[3]
+    if ($lp -match '^(1433|1434|1521|1522|1526|2483|2484|3050|3306|3307|5432|5433|5444|6379|9200|27017|50000|2638|5984|9042|8086|11211)$') { wsL ('Database port listening: {0}:{1} | {2}' -f $la, $lp, $dpr[$li]) }
+  }
+}
+if (-not $dbs.Count) { wsL 'No database service found.' }
+function wsKV($file, $keys) {
+  $h = @{}
+  foreach ($l in @(Get-Content -LiteralPath $file)) {
+    if ($l -match "^\s*([A-Za-z_.-]+)\s*[=:]\s*('[^']*'|`"[^`"]*`"|[^#;\s]+)") { $k = $Matches[1].ToLower() -replace '-', '_'; if ($keys -contains $k) { $h[$k] = $Matches[2].Trim("'").Trim('"') } }
+    elseif ($l -match '^\s*([A-Za-z_.-]+)\s*$') { $k = $Matches[1].ToLower() -replace '-', '_'; if ($keys -contains $k) { $h[$k] = 'on' } }
+  }
+  $h
+}
+# PostgreSQL: data folder from the service command line; pg_hba.conf rules and chosen postgresql.conf keys
+foreach ($s in @($dbs | Where-Object { $_.PathName -match '(?i)pg_ctl' })) {
+  if ($s.PathName -match '(?i)-D\s+("([^"]+)"|(\S+))') { $dd = ($Matches[2] + $Matches[3]) -replace '/', '\' } else { continue }
+  $pk = @('listen_addresses', 'port', 'ssl', 'password_encryption', 'log_connections', 'log_disconnections', 'wal_level', 'archive_mode', 'archive_command', 'max_wal_senders', 'primary_conninfo', 'hba_file')
+  $cf = wsKV (Join-Path $dd 'postgresql.conf') $pk; $af = wsKV (Join-Path $dd 'postgresql.auto.conf') $pk; foreach ($k in $af.Keys) { $cf[$k] = $af[$k] }
+  wsL ('PostgreSQL {0} ({1}), data {2}' -f (Get-Content -LiteralPath (Join-Path $dd 'PG_VERSION') | Select-Object -First 1), $s.Name, $dd)
+  if (-not (Test-Path -LiteralPath (Join-Path $dd 'postgresql.conf'))) { wsL '  configuration files not readable with this account'; continue }
+  foreach ($k in $pk) { $v = $cf[$k]; if ($k -eq 'primary_conninfo' -and $v) { $v = $v -replace '(?i)password\s*=\s*\S+', 'password=***' }; wsL ('  {0} = {1}' -f $k, $(if ($v) { wsM $v 150 } else { '(default)' })) }
+  $hf = if ($cf['hba_file']) { $cf['hba_file'] -replace '/', '\' } else { Join-Path $dd 'pg_hba.conf' }
+  $ssl = $cf['ssl'] -match '^(on|true|1)$'; $wide = $false
+  wsL '  pg_hba.conf rules, first match wins (type | database | user | address | method):'
+  $prev = @()
+  foreach ($l in @(Get-Content -LiteralPath $hf | Where-Object { $_ -match '^\s*(host|hostssl|hostnossl|local)\s' } | Select-Object -First 40)) {
+    $f = @($l.Trim() -split '\s+'); $sh = $false
+    foreach ($q in $prev) { if (($q[0] -eq $f[0] -or $q[0] -eq 'host') -and ($q[1] -eq $f[1] -or ($q[1] -eq 'all' -and $f[1] -ne 'replication')) -and ($q[2] -eq $f[2] -or $q[2] -eq 'all') -and ($q[3] -eq $f[3] -or ($q[3] -match '^(0\.0\.0\.0/0|all)$' -and $f[3] -notmatch ':'))) { $sh = $true; break } }
+    wsL ('    ' + ($f -join ' | ') + $(if ($sh) { '   (never used: an earlier line matches first)' } else { '' }))
+    if ($f[0] -eq 'local' -or $sh) { continue }
+    $prev += , $f
+    $a = $f[3]; $m = @($f | Where-Object { $_ -match '^(trust|reject|md5|password|scram-sha-256|gss|sspi|ident|peer|ldap|radius|cert|pam|bsd)$' })[0]
+    if ($a -notmatch '^(127\.|::1)') { $wide = $true }
+    if ($m -eq 'trust' -and $f[1] -eq 'replication') { wsW ('PostgreSQL ' + $dd + ': from ' + $a + ' anyone can copy the whole database (pg_basebackup) as ' + $f[2] + ' with no password (trust)') }
+    elseif ($m -eq 'trust') { wsW ('PostgreSQL ' + $dd + ': pg_hba lets ' + $a + ' log in as ' + $f[2] + ' to ' + $f[1] + ' with no password (trust)') }
+    elseif ($m -eq 'password') { wsW ('PostgreSQL ' + $dd + ': pg_hba sends passwords in clear text from ' + $a) }
+    elseif ($a -match '^(0\.0\.0\.0/0|::/0|all|\*)$') { wsW ('PostgreSQL ' + $dd + ': pg_hba accepts ' + $f[1] + '/' + $f[2] + ' from any address (' + $a + ', ' + $m + ')') }
+  }
+  if ($wide -and -not $ssl) { wsW ('PostgreSQL ' + $dd + ': network logins allowed but ssl is off, so queries and data cross the network unencrypted') }
+}
+# SQL Server: per instance from the registry (login mode, TCP, encryption, login audit, version)
+foreach ($r in @('HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Microsoft SQL Server')) {
+  $in = Get-ItemProperty "$r\Instance Names\SQL"; if (-not $in) { continue }
+  foreach ($p in @($in.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' })) {
+    $b = "$r\" + $p.Value; $st = Get-ItemProperty "$b\Setup"; $ms = Get-ItemProperty "$b\MSSQLServer"
+    $tc = Get-ItemProperty "$b\MSSQLServer\SuperSocketNetLib\Tcp"; $ia = Get-ItemProperty "$b\MSSQLServer\SuperSocketNetLib\Tcp\IPAll"; $nl = Get-ItemProperty "$b\MSSQLServer\SuperSocketNetLib"
+    $lm = @{ 1 = 'Windows only'; 2 = 'Windows and SQL logins (sa possible)' }[[int]$ms.LoginMode]; $au = @('none', 'success only', 'failures only', 'success and failures')[[int]$ms.AuditLevel]
+    $pv = if ($st.PatchLevel) { $st.PatchLevel } else { $st.Version }
+    wsL ('SQL Server {0} ({1}) {2} {3}: logins {4}; TCP {5} port {6}{7}; force encryption {8}; login audit {9}' -f $p.Name, $p.Value, $pv, $st.Edition, $lm, $(if ($tc.Enabled -eq 1) { 'on' } else { 'off' }), $ia.TcpPort, $(if ($ia.TcpDynamicPorts) { ' dynamic ' + $ia.TcpDynamicPorts } else { '' }), $nl.ForceEncryption, $au)
+    if ([int](([string]$st.Version -split '\.')[0]) -le 13 -and $st.Version) { wsW ('SQL Server ' + $p.Name + ' version ' + $st.Version + ' is out of Microsoft support (2016 and older)') }
+    if ($pv -match '^(16\.0\.1000|15\.0\.2000|14\.0\.1000|13\.0\.1601|12\.0\.2000|11\.0\.2100)\.') { wsW ('SQL Server ' + $p.Name + ' ' + $pv + ' is the release build with no update installed') }
+    if ($ms.LoginMode -eq 2 -and $tc.Enabled -eq 1) { wsW ('SQL Server ' + $p.Name + ' accepts SQL logins (such as sa) over the network; check sa is disabled or has a strong password') }
+  }
+}
+# Oracle, MySQL/MariaDB, MongoDB: homes and chosen configuration lines, password lines dropped
+foreach ($k in @(Get-ChildItem 'HKLM:\SOFTWARE\ORACLE', 'HKLM:\SOFTWARE\WOW6432Node\ORACLE' | Where-Object { $_.PSChildName -match '^KEY_' })) {
+  $o = Get-ItemProperty $k.PSPath; wsL ('Oracle home {0}: {1}, SID {2}' -f $k.PSChildName, $o.ORACLE_HOME, $o.ORACLE_SID)
+  if ($k.PSChildName -match '(?i)(8|9|10|11|12)[igc]') { wsW ('Oracle ' + $k.PSChildName + ' looks like an old release out of support') }
+  foreach ($f in @('listener.ora', 'sqlnet.ora')) { foreach ($l in @(Get-Content -LiteralPath ($o.ORACLE_HOME + '\network\admin\' + $f) | Where-Object { $_ -match '\S' -and $_ -notmatch '^\s*#' -and $_ -notmatch '(?i)passw' } | Select-Object -First 25)) { wsL ('  ' + $f + ': ' + (wsM $l.Trim() 150)) } }
+}
+foreach ($s in @($dbs | Where-Object { $_.PathName -match '(?i)mysqld|mariadb|mongod' })) {
+  if ($s.PathName -match '(?i)(--defaults-file|--config|-f)[= ]"?([^"]+?\.(ini|cnf|cfg|conf))') { $cp = $Matches[2] } else { continue }
+  $kv = wsKV $cp @('bind_address', 'port', 'skip_networking', 'skip_grant_tables', 'local_infile', 'secure_file_priv', 'require_secure_transport', 'bindip', 'authorization', 'datadir', 'dbpath')
+  wsL ('  ' + $cp + ': ' + (($kv.Keys | Sort-Object | ForEach-Object { $_ + '=' + $kv[$_] }) -join '; '))
+  if ($kv.ContainsKey('skip_grant_tables')) { wsW ('MySQL ' + $s.Name + ' runs with skip-grant-tables: no password is checked') }
+  if ($s.PathName -match '(?i)mongod' -and $kv['authorization'] -ne 'enabled') { wsW ('MongoDB ' + $s.Name + ' has no authorization enabled in its configuration') }
+}
 #endregion
 #region finish
 wsH 'SUMMARY OF WARNINGS'
