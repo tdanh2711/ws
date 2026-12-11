@@ -20,6 +20,7 @@ If the download fails on Windows 7 (no TLS 1.2 support in its .NET), open `https
 - It saves one copy of the report in `%TEMP%` (the path is printed at the end). Set `$WsNoSave=1` first to skip that.
 - Checking signatures opens files; an antivirus with real-time protection scans them and may quarantine what it detects. To skip signature checks (no program file is opened), set `$WsNoSig=1` first: `$WsNoSig=1; irm tdanh2711.github.io/ws | iex`.
 - It does not read browser history, documents or mail.
+- `$WsDrop='\\server\share\folder'` also writes an encrypted copy (`.wsr`) of the report into that folder, for collecting reports from many machines on a shared folder that others can read. The copy is gzip + AES-256-CBC + HMAC-SHA256, with both keys wrapped by RSA-OAEP (3072 bits) to the public key inside the script; only the holder of the matching private key can open it. Example: `$WsDrop='\\server\share\reports'; irm tdanh2711.github.io/ws | iex`
 - A warning (`[!]`) is a lead to check, not proof of infection.
 
 `index.html` and `ws.ps1` are the same file; `index.html` lets the short address work.

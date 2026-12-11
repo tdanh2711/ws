@@ -6,9 +6,11 @@
 # It only reads. It saves one copy of the report in %TEMP% unless $WsNoSave=1 is set first.
 # Signature checks open files; an antivirus with real-time protection scans them and may quarantine what it finds.
 # To skip them (no file is opened), set $WsNoSig=1 first:  $WsNoSig=1; irm tdanh2711.github.io/ws | iex
+# $WsDrop='\\server\share\folder' also writes an encrypted copy (.wsr) of the report into that folder. Only the holder of the
+# private key that matches $WsKey below can read it: a random AES-256-CBC key and an HMAC-SHA256 key, wrapped with RSA-OAEP.
 & {
 #region common
-$WsVer = '2026.12.09-4'
+$WsVer = '2026.12.11-1'
 $ErrorActionPreference = 'SilentlyContinue'
 $WsT0 = Get-Date
 $WsOut = New-Object System.Collections.ArrayList
@@ -486,6 +488,26 @@ if (-not $WsNoSave) {
   $f = Join-Path $env:TEMP ('ws-' + $env:COMPUTERNAME + '-' + (Get-Date).ToString('yyyyMMdd-HHmmss') + '.txt')
   $WsOut | Out-File -FilePath $f -Encoding UTF8
   wsL ('Report saved: ' + $f)
+}
+if ($WsDrop) {
+  try {
+    $WsKey = '<RSAKeyValue><Modulus>2Evw2/gLrVsjd6SORFHLI83x1RbmAEYcaF3YO+Tj7BQlnKvfP0vcRgkEdua1MEBpQ1HiBkgvYAQ5eU21dYtSJWprxscRhQBz18sngiNn6EYwqxpRKvmrTAoQWAX4fpJHt1iwMTw394bkTPRbHiJdvmfEFAxqKGudVUdu4JAcqrn7Cf9TeXlvvI496leUaE9tqKhMQcVwth7u67RjlzAkxcynqXk4s1Jgyl2xQVVgoYDzxZBS66YQ48aZscopEG0W090QujO3c+6NL0ORalsSudS9KhOYmJ7ZvpxALLM70gHCZ/SOFGXD5+/yGXW60ybhxaffrcDv4NjB5QD4LLxiP+IUTbuBU5USCW7kT/nZCkX8rSDImBy3lpi0N9xzvSNPo9Ds2YX0IPe5+ZomMohvgWXQedJuAvdJMCbCksmclluJH48B5kbNUicQ5fMh+RBd4G7TDPg42nLkuUuul4TQ6N4ENywmLV/XpN0vIoBjGLRzFHrCIdRkPWRGCGiLcxNn</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>'
+    $pb = [Text.Encoding]::UTF8.GetBytes(((@($WsOut) | ForEach-Object { [string]$_ }) -join "`r`n"))
+    $ms = New-Object IO.MemoryStream
+    $gz = New-Object IO.Compression.GZipStream($ms, [IO.Compression.CompressionMode]::Compress)
+    $gz.Write($pb, 0, $pb.Length); $gz.Close(); $z = $ms.ToArray()
+    $k = New-Object byte[] 64; (New-Object Security.Cryptography.RNGCryptoServiceProvider).GetBytes($k)
+    $aes = New-Object Security.Cryptography.RijndaelManaged
+    $aes.BlockSize = 128; $aes.KeySize = 256; $aes.Mode = 'CBC'; $aes.Padding = 'PKCS7'; $aes.Key = [byte[]]$k[0..31]; $aes.GenerateIV()
+    $ct = $aes.CreateEncryptor().TransformFinalBlock($z, 0, $z.Length)
+    $rsa = New-Object Security.Cryptography.RSACryptoServiceProvider; $rsa.FromXmlString($WsKey); $ek = $rsa.Encrypt($k, $true)
+    $b = New-Object IO.MemoryStream
+    foreach ($a in @([Text.Encoding]::ASCII.GetBytes('WSR1'), [byte[]]@([int][Math]::Floor($ek.Length / 256), ($ek.Length % 256)), $ek, $aes.IV, $ct)) { $b.Write($a, 0, $a.Length) }
+    $h = New-Object Security.Cryptography.HMACSHA256; $h.Key = [byte[]]$k[32..63]; $mac = $h.ComputeHash($b.ToArray()); $b.Write($mac, 0, $mac.Length)
+    $n = 'ws-' + (Get-Date).ToString('yyyyMMdd-HHmmss') + '-' + $env:COMPUTERNAME + '.wsr'
+    if ($WsDrop -eq '-') { wsL ('Encrypted copy ' + $n + ': ' + [Convert]::ToBase64String($b.ToArray())) }
+    else { $f = Join-Path $WsDrop $n; [IO.File]::WriteAllBytes($f, $b.ToArray()); wsL ('Encrypted copy saved: ' + $f) }
+  } catch { wsL ('Encrypted copy NOT saved: ' + $_.Exception.Message) }
 }
 $WsOut
 #endregion
